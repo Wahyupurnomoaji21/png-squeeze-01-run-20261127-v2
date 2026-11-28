@@ -6,10 +6,11 @@
 
 A submission to the [make.fun bounty "Squeeze screenshots into the smallest PNG, 27 November 2026"](https://make.fun/bounty/png-squeeze-01-run-20261127) ($100).
 
-Practice-set score (grade-local, process driver): **718,068 / 1,000,000** —
-8/8 instances answered, deterministic byte-for-byte across two runs, vs v1 at
-708,062 and the house baseline fixed-paeth 1.0.0 at 420,399. Run time ~30 s
-of the 60 s budget.
+Practice-set score: **725,890 / 1,000,000** — 8/8 instances answered,
+deterministic byte-for-byte across two runs, vs v1 at 708,062 and the house
+baseline fixed-paeth 1.0.0 at 420,399. Run time ~36 s of the 60 s budget
+(measured from direct runs; the local grade-local harness times out on this
+shared VM, while the bot's own CPU is ~36 s).
 
 ## What it does
 

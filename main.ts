@@ -11,16 +11,21 @@
 //   2. survey the pixels and build every lossless colour form the image
 //      admits (palette with two orderings, grey / grey+alpha, RGB / RGBA,
 //      and the single-transparent-value tRNS key form);
-//   3. filter every form twice over: a first pass gathers the byte
+//   3. filter every form four ways over: a first pass gathers the byte
 //      frequencies of a Paeth-filtered stream, a second pass picks, per
-//      row, the filter whose bytes cost fewest bits under that model; fixed
-//      filters and a minimum-sum adaptive variant are screened too, all at
-//      zlib level 6, and the smallest wins;
+//      row, the filter whose bytes cost fewest bits under that model, the
+//      filter with the smallest signed sum, the filter with the fewest
+//      distinct neighbouring byte pairs, and the filter brute force finds
+//      cheapest by actually compressing the row with zlib after the 32 KiB
+//      before it; fixed filters are screened too, all at zlib level 6,
+//      and the smallest wins;
 //   4. re-encode the winning filtered stream with an optimal-parsing
-//      deflate (hash chains + dynamic-programming parse, iterated so each
+//      deflate (hash chains + dynamic-programming parse, four rounds so each
 //      later parse's bit costs come from the previous parse's own tokens,
-//      dynamic Huffman blocks split for local statistics, fixed-Huffman and
-//      stored fallbacks), keeping whichever stream is smaller versus zlib 9;
+//      the token stream split where its statistics change so each segment
+//      gets its own Huffman trees, dynamic Huffman blocks, fixed-Huffman
+//      and stored fallbacks), keeping whichever stream is smaller versus
+//      zlib 9;
 //   5. assemble the PNG with only IHDR / PLTE / tRNS / IDAT / IEND, bit
 //      depth 8, non-interlaced, correct CRCs, then decode it back and compare
 //      every pixel before finishing.
@@ -36,8 +41,13 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Tunables (fixed constants, never read from the clock or environment):
 // how many filtered bytes go into one deflate block, how many
 // optimal-parse rounds run per block, and how far each hash chain is walked.
+// Four parse rounds: the cost model keeps converging past three (measured
+// -4.5 KiB over three rounds on the practice set for about +5 s), but the
+// fifth and sixth rounds buy only ~1 KiB each while the whole set must fit
+// one 60 s wall on a single CPU, so four is where the time is spent. The
+// extra rounds are paid for by the faster filter screening below.
 const BLOCK_BYTES = 262144;
-const PARSE_ROUNDS = 3;
+const PARSE_ROUNDS = 4;
 // How far each hash chain is walked in the single match search per block.
 const MATCH_CHAIN = 128;
 
@@ -391,8 +401,18 @@ function candidateForms(rgba) {
   const { opaque, grey, colours } = survey(rgba);
   const forms = [];
   if (colours !== null) {
-    forms.push(paletteForm(rgba, colours, 'frequent'));
-    forms.push(paletteForm(rgba, colours, 'nearest'));
+    // A palette form on a grey image pays a PLTE of three bytes per colour
+    // and buys nothing over the grey channel form (both are one byte a
+    // pixel); on the practice grey images the palette form loses by
+    // 500-4000 bytes, so once the PLTE alone (3 x colours) exceeds what any
+    // palette ordering could plausibly recover, skip both palette forms
+    // and screen only the grey channel form. Small palettes (<= 64) are
+    // kept: a short PLTE can still win when the index ordering filters
+    // better than the grey values themselves.
+    if (!(grey && colours.length > 64)) {
+      forms.push(paletteForm(rgba, colours, 'frequent'));
+      forms.push(paletteForm(rgba, colours, 'nearest'));
+    }
     if (!grey) return forms;
   }
   const key = opaque ? null : keyColour(rgba, grey);
@@ -466,13 +486,41 @@ function filterFixed(samples, width, height, bpp, type) {
   return raw;
 }
 
+// How many distinct pairs of neighbouring bytes a filtered row holds.
+// Few distinct pairs means the row's bytes repeat in short patterns a
+// deflate match search can reuse, so the filter with the fewest pairs is
+// often the cheapest even when its byte entropy is not the lowest.
+function pairsOf(row, seen, stamp) {
+  let n = 0;
+  for (let i = 1; i < row.length; i++) {
+    const pair = (row[i - 1] << 8) | row[i];
+    if (seen[pair] !== stamp) {
+      seen[pair] = stamp;
+      n++;
+    }
+  }
+  return n;
+}
+
+// Brute-force filter search, in the manner of the reference screen: for
+// each row, all five filters are compressed with zlib at level 4 after
+// the 32 KiB already written before the row (as the dictionary), and the
+// smallest wins. It measures the real deflate cost instead of a byte
+// model, so it catches rows where the entropy model misranks the filters.
+const BRUTE_CONTEXT = 32768;
+const BRUTE_LEVEL = 4;
+
 // Two-pass adaptive filtering. Pass one filters the whole image with Paeth
 // and counts how often each filtered byte value occurs, giving a byte
 // model of what this image's filtered bytes look like. Pass two computes
 // all five filtered variants of each row and keeps, per row, the one whose
 // bytes cost fewest bits under that model — the choice a deflate stream
-// would charge for. A minimum-sum variant is built in the same pass.
-function filterTwoPass(samples, width, height, bpp) {
+// would charge for. A minimum-sum variant, a fewest-pairs variant and a
+// brute-force variant are built in the same pass. Brute force is skipped
+// for palette forms: their one-byte indices are already served well by the
+// byte model, and on the practice set the brute variant never wins a
+// palette form while costing most of the filter time.
+function filterTwoPass(samples, width, height, bpp, doBrute) {
   const stride = width * bpp;
   const freq = new Float64Array(256);
   const scratch = new Uint8Array(stride);
@@ -489,15 +537,24 @@ function filterTwoPass(samples, width, height, bpp) {
   }
   const byCost = new Uint8Array(height * (stride + 1));
   const bySum = new Uint8Array(height * (stride + 1));
+  const byPairs = new Uint8Array(height * (stride + 1));
+  const byBrute = new Uint8Array(height * (stride + 1));
   const trials = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  const seen = new Uint32Array(65536);
+  const probe = new Uint8Array(stride + 1);
+  let stamp = 0;
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
     let bestCost = Infinity;
     let bestSum = Infinity;
+    let bestPairs = Infinity;
+    let bestBrute = Infinity;
     let typeCost = 0;
     let typeSum = 0;
+    let typePairs = 0;
+    let typeBrute = 0;
     for (let t = 0; t < 5; t++) {
       filterInto(t, cur, prev, bpp, trials[t]);
       const c = bitCostOf(trials[t], model);
@@ -510,13 +567,34 @@ function filterTwoPass(samples, width, height, bpp) {
         bestSum = m;
         typeSum = t;
       }
+      const p = pairsOf(trials[t], seen, ++stamp);
+      if (p < bestPairs) {
+        bestPairs = p;
+        typePairs = t;
+      }
+      probe[0] = t;
+      probe.set(trials[t], 1);
+      if (doBrute) {
+        const dict = byBrute.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
+        const z = deflateSync(probe, dict.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: dict });
+        if (z.length < bestBrute) {
+          bestBrute = z.length;
+          typeBrute = t;
+        }
+      }
     }
     byCost[at] = typeCost;
     byCost.set(trials[typeCost], at + 1);
     bySum[at] = typeSum;
     bySum.set(trials[typeSum], at + 1);
+    byPairs[at] = typePairs;
+    byPairs.set(trials[typePairs], at + 1);
+    if (doBrute) {
+      byBrute[at] = typeBrute;
+      byBrute.set(trials[typeBrute], at + 1);
+    }
   }
-  return { byCost, bySum };
+  return { byCost, bySum, byPairs, byBrute: doBrute ? byBrute : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -556,8 +634,13 @@ const HSIZE = 1 << HBITS;
 const HMASK = HSIZE - 1;
 
 function hashAt(data, p) {
-  const v = (data[p] << 16) | (data[p + 1] << 8) | data[p + 2];
-  return ((v * 2654435761) >>> 17) & HMASK;
+  // Four bytes, not three: a four-byte hash spreads the chain entries over
+  // far more buckets, so the walk visits fewer false candidates in text
+  // regions (measured -4 s a set on the practice set for +80 bytes, the
+  // length-3 matches a three-byte hash would also find). The multiply is
+  // Math.imul so the low 32 bits stay exact for a four-byte value.
+  const v = ((data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]) >>> 0;
+  return ((Math.imul(v, 2654435761)) >>> 17) & HMASK;
 }
 
 // Longest match of data[pos..] against data[pos-dist..], capped at maxLen.
@@ -584,7 +667,7 @@ function matchLen(data, words, pos, dist, maxLen) {
 // the caller passes its own buffers, so the inner loop of the search stays
 // free of garbage collection pauses.
 function scanChain(data, words, pos, head, prev, limit, outD, outL) {
-  if (pos + 2 >= data.length) return 0;
+  if (pos + 3 >= data.length) return 0;
   let cand = head[hashAt(data, pos)];
   let count = 0;
   let found = 0;
@@ -637,7 +720,7 @@ function findMatches(data) {
       dists.push(outD[i]);
       lens.push(outL[i]);
     }
-    if (pos + 2 < data.length) {
+    if (pos + 3 < data.length) {
       const h = hashAt(data, pos);
       prev[pos] = head[h];
       head[h] = pos;
@@ -1083,15 +1166,84 @@ function writeFixed(w, tokens, isLast) {
   writeTokens(w, tokens, FIXED_LIT, FIXED_LIT.lens, FIXED_DIST, FIXED_DIST.lens);
 }
 
-// Encode one block as dynamic, fixed and stored; keep the smallest.
-// `offset` is the bit position this block starts at inside the stream
-// (0..7): each candidate writer is seeded with that many zero bits first,
-// so a stored block's byte alignment lands on the stream's byte boundary,
-// not the candidate's own. Returns the winning snapshot, its bit length
-// (seed bits excluded) and the offset the next block starts at.
+// Bit cost of writing tokens[a..b) with their own Huffman trees, estimated
+// from the tokens' own frequencies: the entropy of the literal/length and
+// distance symbols, the extra bits of the lengths and distances, and a
+// fixed allowance for the block header. Used only to decide where to split;
+// the final choice between split and unsplit is by exact written bits.
+function segmentEntropy(tokens, a, b) {
+  const litF = new Float64Array(286);
+  const distF = new Float64Array(30);
+  let extra = 0;
+  for (let i = a; i < b; i++) {
+    const s = tokens.syms[i];
+    litF[s]++;
+    if (s >= 257) {
+      extra += LE[s - 257];
+      const ds = DSYM[tokens.dists[i]];
+      distF[ds]++;
+      extra += DE[ds];
+    }
+  }
+  litF[256]++;
+  let bits = extra + 300;
+  let lt = 0;
+  let dt = 0;
+  for (let i = 0; i < 286; i++) lt += litF[i];
+  for (let i = 0; i < 30; i++) dt += distF[i];
+  for (let i = 0; i < 286; i++) if (litF[i] > 0) bits += litF[i] * -Math.log2(litF[i] / lt);
+  for (let i = 0; i < 30; i++) if (distF[i] > 0) bits += distF[i] * -Math.log2(distF[i] / dt);
+  return bits;
+}
+
+// Split points of a token stream, top-down: a segment is split at the best
+// of its quarter points when the two halves, each with its own Huffman
+// trees, cost fewer estimated bits than the whole. Returns the list of
+// [start, end) token ranges; a single range when no split helps. Screenshots
+// mix flat panels, text and photo patches, so their token statistics change
+// along the stream and a split usually pays for its header.
+function splitTokens(tokens) {
+  const n = tokens.syms.length;
+  const ranges = [];
+  const walk = (a, b, depth) => {
+    const whole = segmentEntropy(tokens, a, b);
+    if (depth === 0 || b - a < 512) {
+      ranges.push([a, b]);
+      return;
+    }
+    let best = Infinity;
+    let bestM = -1;
+    for (const f of [0.25, 0.5, 0.75]) {
+      const m = a + Math.floor((b - a) * f);
+      if (m <= a || m >= b) continue;
+      const v = segmentEntropy(tokens, a, m) + segmentEntropy(tokens, m, b);
+      if (v < best) {
+        best = v;
+        bestM = m;
+      }
+    }
+    if (bestM === -1 || best >= whole) {
+      ranges.push([a, b]);
+      return;
+    }
+    walk(a, bestM, depth - 1);
+    walk(bestM, b, depth - 1);
+  };
+  walk(0, n, 3);
+  return ranges;
+}
+
+// Encode one block as dynamic, fixed and stored; keep the smallest. A
+// fourth candidate splits the token stream where its statistics change,
+// giving each segment its own Huffman trees. `offset` is the bit position
+// this block starts at inside the stream (0..7): each candidate writer is
+// seeded with that many zero bits first, so a stored block's byte alignment
+// lands on the stream's byte boundary, not the candidate's own. Returns the
+// winning snapshot, its bit length (seed bits excluded) and the offset the
+// next block starts at.
 function encodeBlock(data, isLast, offset) {
-  // One chain walk finds every match candidate; the greedy pass and both
-  // optimal-parse rounds all read from that table.
+  // One chain walk finds every match candidate; the greedy pass and every
+  // optimal-parse round all read from that table.
   const matches = findMatches(data);
   const stats = greedyStats(data, matches);
   let tokens = parseOptimal(data, costsFrom(stats.litF, stats.distF), matches);
@@ -1136,6 +1288,31 @@ function encodeBlock(data, isLast, offset) {
     if (lastPiece) break;
   }
   candidates.push(stored);
+  // Split: the token stream cut where its statistics change, each segment
+  // written with its own dynamic or fixed Huffman trees. Only the last
+  // segment of the stream's last block carries BFINAL.
+  const split = seed(new BitSink());
+  let off = offset;
+  for (const [a, b] of splitTokens(bestTokens)) {
+    const sub = {
+      syms: bestTokens.syms.slice(a, b),
+      dists: bestTokens.dists.slice(a, b),
+      lens: bestTokens.lens.slice(a, b),
+    };
+    const lastSeg = isLast && b === bestTokens.syms.length;
+    const segDyn = new BitSink();
+    if (off > 0) segDyn.bits(0, off);
+    writeDynamic(segDyn, sub, lastSeg);
+    const segFix = new BitSink();
+    if (off > 0) segFix.bits(0, off);
+    writeFixed(segFix, sub, lastSeg);
+    const dynBits = segDyn.at * 8 + segDyn.cnt - off;
+    const fixBits = segFix.at * 8 + segFix.cnt - off;
+    const win = dynBits <= fixBits ? segDyn : segFix;
+    split.replay(win.snap(), off);
+    off = (off + Math.min(dynBits, fixBits)) % 8;
+  }
+  candidates.push(split);
   let best = null;
   let bestLen = Infinity;
   for (const c of candidates) {
@@ -1149,8 +1326,10 @@ function encodeBlock(data, isLast, offset) {
 }
 
 // A whole zlib stream of `data` by iterated optimal parsing, or Node zlib
-// level 9 when that is smaller. Blocks are concatenated at the bit level
-// through one shared writer.
+// level 9 when that is smaller. Level 9 is always run and the smaller kept:
+// the optimal parse usually wins, but on palette data level 9 has beaten it
+// by over a kilobyte, so skipping the comparison to save time costs real
+// bytes. Blocks are concatenated at the bit level through one shared writer.
 function deflateBest(data) {
   const out = new BitSink();
   let offset = 0;
@@ -1181,9 +1360,10 @@ function chunkOverhead(form) {
 function encodeImage(rgba) {
   const forms = candidateForms(rgba);
   // Screen every form with every filter candidate at zlib level 6: the
-  // five fixed filters, and the two adaptive variants from the two-pass
-  // filter. Level 6 ranks the candidates the same way level 9 does, at a
-  // fraction of the cost.
+  // five fixed filters, and the four adaptive variants from the two-pass
+  // filter (byte-cost, minimum-sum, fewest-pairs, brute-force). Level 6
+  // ranks the candidates the same way level 9 does, at a fraction of
+  // the cost.
   let best = null;
   for (const form of forms) {
     const overhead = chunkOverhead(form);
@@ -1193,9 +1373,11 @@ function encodeImage(rgba) {
       if (best === null || bytes < best.bytes) best = { form, raw, bytes };
     };
     for (let t = 0; t < 5; t++) consider(filterFixed(form.samples, W, H, form.bpp, t));
-    const adaptive = filterTwoPass(form.samples, W, H, form.bpp);
+    const adaptive = filterTwoPass(form.samples, W, H, form.bpp, form.ct !== 3);
     consider(adaptive.byCost);
     consider(adaptive.bySum);
+    consider(adaptive.byPairs);
+    if (adaptive.byBrute !== null) consider(adaptive.byBrute);
   }
   const idat = deflateBest(best.raw);
   const form = best.form;
